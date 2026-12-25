@@ -7,6 +7,8 @@ set -eu
 : "${SCW_SECRET_KEY:?required}"
 : "${VOLUME_ID:?required}"
 : "${BUCKET:?required}"
+# Read natively by scw. Required since the CLI moved Instance snapshots to API v2 (2.66).
+: "${SCW_DEFAULT_PROJECT_ID:?required}"
 
 ZONE="${ZONE:-${SCW_DEFAULT_ZONE:-fr-par-1}}"
 REGION="${REGION:-${ZONE%-*}}"
@@ -30,10 +32,15 @@ export RCLONE_CONFIG_SCW_SECRET_ACCESS_KEY="$SCW_SECRET_KEY"
 export RCLONE_CONFIG_SCW_REGION="$REGION"
 export RCLONE_CONFIG_SCW_ENDPOINT="${S3_ENDPOINT:-https://s3.$REGION.scw.cloud}"
 
-# Folder = name of the instance the volume is attached to, otherwise its UUID
+# Folder = name of the instance the volume is attached to, otherwise its UUID.
+# Lookup errors are fatal: silently switching folders would split retention.
 if [ -z "${LABEL:-}" ]; then
-  LABEL="$(scw instance volume get "$VOLUME_ID" zone="$ZONE" -o json 2>/dev/null \
-    | jq -r '.volume.server.name // empty' 2>/dev/null)" || LABEL=""
+  VOLUME_JSON="$(scw instance volume get "$VOLUME_ID" zone="$ZONE" -o json)" || die "unable to read volume $VOLUME_ID"
+  SERVER_ID="$(echo "$VOLUME_JSON" | jq -r '.server_id // empty')"
+  if [ -n "$SERVER_ID" ]; then
+    LABEL="$(scw instance server get "$SERVER_ID" zone="$ZONE" -o json | jq -r '.name // .server.name // empty')" || LABEL=""
+    [ -n "$LABEL" ] || die "unable to read the name of instance $SERVER_ID"
+  fi
 fi
 LABEL="$(echo "${LABEL:-$VOLUME_ID}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-' | sed 's/-*$//')"
 
@@ -63,7 +70,7 @@ wait_stable() {
   size=""
   while :; do
     if raw="$(scw instance snapshot get "$1" zone="$ZONE" -o json 2>&1)" &&
-       st="$(echo "$raw" | jq -re '.snapshot.state // .state' 2>/dev/null)"; then
+       st="$(echo "$raw" | jq -re '.status' 2>/dev/null)"; then
       fails=0
     else
       fails=$((fails + 1))
@@ -87,13 +94,13 @@ wait_stable() {
   done
 }
 
-SNAP="$(scw instance snapshot create volume-id="$VOLUME_ID" name="$NAME" zone="$ZONE" -o json \
-  | jq -r '.snapshot.id // .id // empty')" || SNAP=""
-[ -n "$SNAP" ] || die "unable to create the snapshot. If the volume is Local Storage (l_ssd), the Instance API may no longer support its snapshots: see README notes"
+SNAP="$(scw instance snapshot create base-volume-id="$VOLUME_ID" name="$NAME" zone="$ZONE" -o json \
+  | jq -r '.id // empty')" || SNAP=""
+[ -n "$SNAP" ] || die "unable to create the snapshot"
 log "snapshot $SNAP created"
 
 wait_stable "$SNAP" "" 1800
-scw instance snapshot export snapshot-id="$SNAP" bucket="$BUCKET" key="$KEY" zone="$ZONE" >/dev/null \
+scw instance snapshot export-to-object-storage "$SNAP" bucket="$BUCKET" object-key="$KEY" zone="$ZONE" >/dev/null \
   || die "export call failed"
 log "export in progress..."
 
